@@ -1,11 +1,13 @@
-"""Herramientas del agente: calculadora y archivos dentro de workspace/."""
+"""Herramientas del agente: calculadora, archivos y comandos permitidos."""
 
 import ast
 import operator
+import subprocess
 from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[2] / "workspace"
 MAX_CHARS = 20_000
+ALLOWED_COMMANDS = {"date", "ls", "wc", "head"}
 
 OPERATORS = {
     ast.Add: operator.add,
@@ -56,11 +58,36 @@ def write_file(path, content):
     return f"Guardado: {path} ({len(content)} caracteres)"
 
 
+def run_command(command):
+    """Ejecuta un comando de la lista, sin shell y sin opciones."""
+    parts = command.split()
+    if not parts or parts[0] not in ALLOWED_COMMANDS:
+        allowed = ", ".join(sorted(ALLOWED_COMMANDS))
+        raise ValueError(f"Comando no permitido. Permitidos: {allowed}")
+    for argument in parts[1:]:
+        if argument.startswith("-"):
+            raise ValueError("No se permiten opciones")
+        safe_path(argument)
+    result = subprocess.run(
+        parts,
+        cwd=WORKSPACE,
+        env={"PATH": "/usr/bin:/bin"},  # sin las llaves de API
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip())
+    return result.stdout[:MAX_CHARS] or "(sin salida)"
+
+
 FUNCTIONS = {
     "calculator": calculator,
     "list_files": list_files,
     "read_file": read_file,
     "write_file": write_file,
+    "run_command": run_command,
 }
 
 
@@ -96,6 +123,11 @@ TOOLS = [
         "Crea o sobrescribe un archivo de texto en la carpeta de trabajo.",
         path="Ruta relativa, por ejemplo informe.md",
         content="Texto completo del archivo",
+    ),
+    schema(
+        "run_command",
+        "Ejecuta date, ls, wc o head en la carpeta de trabajo, sin opciones.",
+        command="Ejemplo: wc informe.md",
     ),
 ]
 
