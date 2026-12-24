@@ -3,3 +3,4 @@
 | Date | Item | Cost (USD) | Notes |
 |------|------|-----------|-------|
 | 2026-12-23 | RunPod test pod (start/terminate) | ~0.02 | Practice run |
+| 2026-12-24 | Claude API web search test (2 searches, estimate) | ~0.02 USD | Milestone 2 |
