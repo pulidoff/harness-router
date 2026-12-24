@@ -1,12 +1,14 @@
-"""Bucle de un agente con herramientas locales, búsqueda web y MCP."""
+"""Bucle de un agente con herramientas, permisos y tope de gasto."""
 
 import asyncio
+import os
 import sys
 
 from anthropic import AsyncAnthropic
 from dotenv import load_dotenv
 from mcp import Client, StdioServerParameters
 
+from harness_router.limits import MAX_COST_USD, approve, response_cost
 from harness_router.tools import TOOLS, run_tool
 
 MODEL = "claude-haiku-5-5"
@@ -17,13 +19,15 @@ MCP_SERVER = StdioServerParameters(
     command=sys.executable, args=["-m", "harness_router.mcp_server"]
 )
 DEFAULT_GOAL = (
-    "Calcula la corriente de línea de una carga trifásica de 15 kW a 400 V "
-    "con factor de potencia 0.85 y guarda el resultado en corriente.md."
+    "Calcula la corriente de línea de una carga trifásica de 22 kW a 400 V "
+    "con factor de potencia 0.9 y guarda el resultado en corriente.md."
 )
 
 
 async def call_tool(mcp_client, mcp_names, name, tool_input):
-    """Envía la llamada al servidor MCP o a la herramienta local."""
+    """Pide permiso y envía la llamada a MCP o a la herramienta local."""
+    if not approve(name, tool_input):
+        return "El usuario no permitió esta acción. No la reintentes.", True
     if name not in mcp_names:
         return run_tool(name, tool_input)
     try:
@@ -37,7 +41,9 @@ async def call_tool(mcp_client, mcp_names, name, tool_input):
 async def run_agent(goal):
     client = AsyncAnthropic()
     messages = [{"role": "user", "content": goal}]
-    print(f"OBJETIVO: {goal}\n")
+    max_cost = float(os.environ.get("MAX_COST_USD", MAX_COST_USD))
+    total_cost = 0.0
+    print(f"OBJETIVO: {goal}\nTOPE DE GASTO: {max_cost} USD\n")
 
     async with Client(MCP_SERVER) as mcp_client:
         listed = await mcp_client.list_tools()
@@ -59,10 +65,12 @@ async def run_agent(goal):
                 tools=TOOLS + mcp_tools + [WEB_SEARCH],
                 messages=messages,
             )
+            total_cost += response_cost(response.usage)
             print(
                 f"--- Iteración {iteration} "
                 f"(entrada: {response.usage.input_tokens}, "
-                f"salida: {response.usage.output_tokens} tokens) ---"
+                f"salida: {response.usage.output_tokens} tokens, "
+                f"acumulado: {total_cost:.5f} USD) ---"
             )
 
             for block in response.content:
@@ -74,14 +82,19 @@ async def run_agent(goal):
 
             messages.append({"role": "assistant", "content": response.content})
 
+            # Condición de parada: el modelo terminó.
+            if response.stop_reason not in ("tool_use", "pause_turn"):
+                print(f"\nFIN: {response.stop_reason}")
+                return
+
+            # Tope de gasto: no se ejecuta nada más.
+            if total_cost >= max_cost:
+                print(f"\nFIN: se alcanzó el tope de gasto de {max_cost} USD")
+                return
+
             # La API pausó un turno largo: se reenvía para que continúe.
             if response.stop_reason == "pause_turn":
                 continue
-
-            # Condición de parada: el modelo ya no pide herramientas.
-            if response.stop_reason != "tool_use":
-                print(f"\nFIN: {response.stop_reason}")
-                return
 
             results = []
             for block in response.content:
