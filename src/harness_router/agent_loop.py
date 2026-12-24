@@ -1,67 +1,19 @@
-"""Hito 1: bucle mínimo de un agente con una sola herramienta."""
+"""Bucle de un agente con herramientas."""
 
-import ast
-import operator
 import sys
 
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
+from harness_router.tools import TOOLS, run_tool
+
 MODEL = "claude-haiku-5-5"
-MAX_ITERATIONS = 5
+MAX_ITERATIONS = 8
 DEFAULT_GOAL = (
-    "Una carga trifásica de 15 kW trabaja a 400 V con factor de potencia 0.85. "
-    "Calcula la corriente de línea. Usa la calculadora para las operaciones."
+    "Calcula la corriente de línea de una carga trifásica de 15 kW a 400 V "
+    "con factor de potencia 0.85 usando la calculadora. Guarda el cálculo en "
+    "informe.md, léelo para comprobarlo y dime qué quedó escrito."
 )
-
-TOOLS = [
-    {
-        "name": "calculator",
-        "description": (
-            "Evalúa una expresión aritmética con +, -, *, / y paréntesis. "
-            "Para raíz de 3 usa 1.7320508."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "expression": {
-                    "type": "string",
-                    "description": "Ejemplo: (2 + 3) * 4",
-                }
-            },
-            "required": ["expression"],
-        },
-    }
-]
-
-OPERATORS = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-}
-
-
-def evaluate(node):
-    """Recorre la expresión y solo permite números y operaciones básicas."""
-    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
-        return node.value
-    if isinstance(node, ast.BinOp) and type(node.op) in OPERATORS:
-        return OPERATORS[type(node.op)](evaluate(node.left), evaluate(node.right))
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-        return -evaluate(node.operand)
-    raise ValueError("Expresión no permitida")
-
-
-def run_tool(name, tool_input):
-    """Ejecuta una herramienta y devuelve (resultado, hubo_error)."""
-    if name != "calculator":
-        return f"Herramienta desconocida: {name}", True
-    try:
-        tree = ast.parse(tool_input["expression"], mode="eval")
-        return str(evaluate(tree.body)), False
-    except Exception as error:
-        return f"Error: {error}", True
 
 
 def run_agent(goal):
@@ -72,7 +24,7 @@ def run_agent(goal):
     for iteration in range(1, MAX_ITERATIONS + 1):
         response = client.messages.create(
             model=MODEL,
-            max_tokens=1024,
+            max_tokens=2048,
             tools=TOOLS,
             messages=messages,
         )
