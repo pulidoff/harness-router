@@ -1,4 +1,4 @@
-"""Bucle de un agente con herramientas, permisos y tope de gasto."""
+"""Bucle de un agente con herramientas, permisos, gasto y memoria."""
 
 import asyncio
 import os
@@ -9,6 +9,13 @@ from dotenv import load_dotenv
 from mcp import Client, StdioServerParameters
 
 from harness_router.limits import MAX_COST_USD, approve, response_cost
+from harness_router.memory import (
+    COMPACT_TOKENS,
+    MIN_MESSAGES,
+    compact,
+    load_memory,
+    update_memory,
+)
 from harness_router.tools import TOOLS, run_tool
 
 MODEL = "claude-haiku-5-5"
@@ -42,8 +49,15 @@ async def run_agent(goal):
     client = AsyncAnthropic()
     messages = [{"role": "user", "content": goal}]
     max_cost = float(os.environ.get("MAX_COST_USD", MAX_COST_USD))
+    compact_at = int(os.environ.get("COMPACT_TOKENS", COMPACT_TOKENS))
     total_cost = 0.0
-    print(f"OBJETIVO: {goal}\nTOPE DE GASTO: {max_cost} USD\n")
+    print(f"OBJETIVO: {goal}\nTOPE DE GASTO: {max_cost} USD")
+
+    extra = {}
+    memory = load_memory()
+    if memory:
+        extra["system"] = f"Notas de tareas anteriores:\n{memory}"
+        print(f"\nMEMORIA CARGADA:\n{memory}")
 
     async with Client(MCP_SERVER) as mcp_client:
         listed = await mcp_client.list_tools()
@@ -56,7 +70,7 @@ async def run_agent(goal):
             for tool in listed.tools
         ]
         mcp_names = {tool["name"] for tool in mcp_tools}
-        print(f"HERRAMIENTAS MCP: {', '.join(sorted(mcp_names))}\n")
+        print(f"\nHERRAMIENTAS MCP: {', '.join(sorted(mcp_names))}\n")
 
         for iteration in range(1, MAX_ITERATIONS + 1):
             response = await client.messages.create(
@@ -64,6 +78,7 @@ async def run_agent(goal):
                 max_tokens=2048,
                 tools=TOOLS + mcp_tools + [WEB_SEARCH],
                 messages=messages,
+                **extra,
             )
             total_cost += response_cost(response.usage)
             print(
@@ -73,8 +88,10 @@ async def run_agent(goal):
                 f"acumulado: {total_cost:.5f} USD) ---"
             )
 
+            answer = ""
             for block in response.content:
                 if block.type == "text":
+                    answer += block.text
                     print(block.text, end="")
                 elif block.type == "server_tool_use":
                     print(f"\nBÚSQUEDA: {block.input}")
@@ -84,6 +101,9 @@ async def run_agent(goal):
 
             # Condición de parada: el modelo terminó.
             if response.stop_reason not in ("tool_use", "pause_turn"):
+                if total_cost < max_cost:
+                    total_cost += await update_memory(client, MODEL, goal, answer)
+                    print(f"\nMEMORIA ACTUALIZADA (total: {total_cost:.5f} USD)")
                 print(f"\nFIN: {response.stop_reason}")
                 return
 
@@ -112,6 +132,15 @@ async def run_agent(goal):
                         }
                     )
             messages.append({"role": "user", "content": results})
+
+            # Contexto grande e historial acumulado: se resume.
+            if (
+                response.usage.input_tokens > compact_at
+                and len(messages) >= MIN_MESSAGES
+            ):
+                messages, cost = await compact(client, MODEL, goal, messages)
+                total_cost += cost
+                print("\nHISTORIAL RESUMIDO\n")
 
         print(f"\nFIN: se alcanzó el tope de {MAX_ITERATIONS} iteraciones")
 
