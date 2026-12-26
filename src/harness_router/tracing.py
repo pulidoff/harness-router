@@ -5,7 +5,7 @@ from contextlib import contextmanager
 
 from langfuse import get_client
 
-from harness_router.limits import INPUT_PRICE, OUTPUT_PRICE, SEARCH_PRICE
+from harness_router.limits import cost_breakdown
 
 # La librería de Anthropic crea sus propios pasos y duplica tokens y costo.
 # Se desactivan antes de crear cualquier cliente.
@@ -45,14 +45,7 @@ def observe(name, as_type="span", **kwargs):
 
 def claude_usage(usage):
     """Tokens y costo de una llamada a Claude, en el formato de Langfuse."""
-    searches = 0
-    if usage.server_tool_use:
-        searches = usage.server_tool_use.web_search_requests
-    cost = {
-        "input": usage.input_tokens * INPUT_PRICE,
-        "output": usage.output_tokens * OUTPUT_PRICE,
-        "web_search": searches * SEARCH_PRICE,
-    }
+    cost = cost_breakdown(usage)
     cost["total"] = sum(cost.values())
     return {
         "usage_details": {

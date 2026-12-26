@@ -5,3 +5,6 @@ __pycache__/
 
 workspace/
 memory.md
+bench_workspace/
+bench_logs/
+results/*parcial*
