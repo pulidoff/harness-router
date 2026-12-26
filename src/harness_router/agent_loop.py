@@ -1,4 +1,4 @@
-"""Bucle de un agente con herramientas, permisos, gasto y memoria."""
+"""Bucle de un agente con herramientas, permisos, gasto, memoria y trazas."""
 
 import asyncio
 import os
@@ -17,6 +17,7 @@ from harness_router.memory import (
     update_memory,
 )
 from harness_router.tools import TOOLS, run_tool
+from harness_router.tracing import claude_usage, flush, observe
 
 MODEL = "claude-haiku-5-5"
 MAX_ITERATIONS = 8
@@ -31,10 +32,8 @@ DEFAULT_GOAL = (
 )
 
 
-async def call_tool(mcp_client, mcp_names, name, tool_input):
-    """Pide permiso y envía la llamada a MCP o a la herramienta local."""
-    if not approve(name, tool_input):
-        return "El usuario no permitió esta acción. No la reintentes.", True
+async def _execute(mcp_client, mcp_names, name, tool_input):
+    """Envía la llamada a MCP o a la herramienta local."""
     if name not in mcp_names:
         return run_tool(name, tool_input)
     try:
@@ -45,12 +44,34 @@ async def call_tool(mcp_client, mcp_names, name, tool_input):
         return f"Error: {error}", True
 
 
-async def run_agent(goal):
+async def call_tool(mcp_client, mcp_names, name, tool_input):
+    """Pide permiso, ejecuta la herramienta y registra el paso."""
+    # El permiso va fuera del paso para no medir tu tiempo de respuesta.
+    allowed = approve(name, tool_input)
+    with observe(name, as_type="tool", input=tool_input) as span:
+        if allowed:
+            output, is_error = await _execute(
+                mcp_client, mcp_names, name, tool_input
+            )
+        else:
+            output = "El usuario no permitió esta acción. No la reintentes."
+            is_error = True
+        span.update(
+            output=output,
+            level="ERROR" if is_error else "DEFAULT",
+            status_message="error" if is_error else "ok",
+        )
+    return output, is_error
+
+
+async def _loop(goal):
+    """Ejecuta la tarea. Devuelve (respuesta, motivo de fin, costo)."""
     client = AsyncAnthropic()
     messages = [{"role": "user", "content": goal}]
     max_cost = float(os.environ.get("MAX_COST_USD", MAX_COST_USD))
     compact_at = int(os.environ.get("COMPACT_TOKENS", COMPACT_TOKENS))
     total_cost = 0.0
+    answer = ""
     print(f"OBJETIVO: {goal}\nTOPE DE GASTO: {max_cost} USD")
 
     extra = {}
@@ -73,13 +94,29 @@ async def run_agent(goal):
         print(f"\nHERRAMIENTAS MCP: {', '.join(sorted(mcp_names))}\n")
 
         for iteration in range(1, MAX_ITERATIONS + 1):
-            response = await client.messages.create(
+            with observe(
+                "claude",
+                as_type="generation",
                 model=MODEL,
-                max_tokens=2048,
-                tools=TOOLS + mcp_tools + [WEB_SEARCH],
-                messages=messages,
-                **extra,
-            )
+                input=messages,
+                metadata={"iteracion": str(iteration)},
+            ) as generation:
+                response = await client.messages.create(
+                    model=MODEL,
+                    max_tokens=2048,
+                    tools=TOOLS + mcp_tools + [WEB_SEARCH],
+                    messages=messages,
+                    **extra,
+                )
+                generation.update(
+                    output=[
+                        block.model_dump()
+                        for block in response.content
+                        if block.type in ("text", "tool_use", "server_tool_use")
+                    ],
+                    status_message=response.stop_reason,
+                    **claude_usage(response.usage),
+                )
             total_cost += response_cost(response.usage)
             print(
                 f"--- Iteración {iteration} "
@@ -105,12 +142,12 @@ async def run_agent(goal):
                     total_cost += await update_memory(client, MODEL, goal, answer)
                     print(f"\nMEMORIA ACTUALIZADA (total: {total_cost:.5f} USD)")
                 print(f"\nFIN: {response.stop_reason}")
-                return
+                return answer, response.stop_reason, total_cost
 
             # Tope de gasto: no se ejecuta nada más.
             if total_cost >= max_cost:
                 print(f"\nFIN: se alcanzó el tope de gasto de {max_cost} USD")
-                return
+                return answer, "tope_de_gasto", total_cost
 
             # La API pausó un turno largo: se reenvía para que continúe.
             if response.stop_reason == "pause_turn":
@@ -143,6 +180,32 @@ async def run_agent(goal):
                 print("\nHISTORIAL RESUMIDO\n")
 
         print(f"\nFIN: se alcanzó el tope de {MAX_ITERATIONS} iteraciones")
+        return answer, "tope_de_iteraciones", total_cost
+
+
+async def run_agent(goal):
+    """Ejecuta la tarea dentro de una traza y registra si tuvo éxito."""
+    try:
+        with observe(
+            "agente", as_type="agent", input=goal, metadata={"modelo": MODEL}
+        ) as trace:
+            try:
+                answer, reason, total_cost = await _loop(goal)
+            except BaseException:
+                trace.score_trace(name="exito", value=0, data_type="BOOLEAN")
+                raise
+            ok = reason == "end_turn"
+            trace.update(
+                output=answer,
+                level="DEFAULT" if ok else "WARNING",
+                status_message=reason,
+            )
+            trace.score_trace(
+                name="exito", value=1 if ok else 0, data_type="BOOLEAN"
+            )
+            return answer, reason, total_cost
+    finally:
+        flush()
 
 
 if __name__ == "__main__":

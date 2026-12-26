@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from harness_router.limits import response_cost
+from harness_router.tracing import claude_usage, observe
 
 MEMORY_FILE = Path(__file__).resolve().parents[2] / "memory.md"
 MAX_MEMORY_CHARS = 2_000
@@ -19,13 +20,16 @@ def load_memory():
     return MEMORY_FILE.read_text(encoding="utf-8").strip()
 
 
-async def _ask(client, model, prompt):
+async def _ask(client, model, prompt, step):
     """Llamada corta sin herramientas. Devuelve (texto, costo)."""
-    response = await client.messages.create(
-        model=model,
-        max_tokens=1024,
-        messages=[{"role": "user", "content": prompt}],
-    )
+    # A la traza van solo tokens y costo, no el texto de la memoria.
+    with observe(step, as_type="generation", model=model) as generation:
+        response = await client.messages.create(
+            model=model,
+            max_tokens=1024,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        generation.update(**claude_usage(response.usage))
     text = "".join(b.text for b in response.content if b.type == "text")
     return text.strip(), response_cost(response.usage)
 
@@ -40,7 +44,7 @@ async def update_memory(client, model, goal, answer):
         f"NOTAS ACTUALES:\n{load_memory() or '(ninguna)'}\n\n"
         f"TAREA:\n{goal}\n\nRESULTADO:\n{answer}"
     )
-    notes, cost = await _ask(client, model, prompt)
+    notes, cost = await _ask(client, model, prompt, "actualizar-memoria")
     if notes:
         MEMORY_FILE.write_text(notes[:MAX_MEMORY_CHARS] + "\n", encoding="utf-8")
     return cost
@@ -95,7 +99,7 @@ async def compact(client, model, goal, messages):
         "errores. Sé breve.\n\n"
         f"OBJETIVO: {goal}\n\n{_transcript(messages)}"
     )
-    summary, cost = await _ask(client, model, prompt)
+    summary, cost = await _ask(client, model, prompt, "resumir-historial")
     content = (
         f"{goal}\n\n{DONE_MARK}\n{_done_tools(messages)}\n\n"
         f"{SUMMARY_MARK}\n{summary}\n\n"
